@@ -1,0 +1,604 @@
+//@version=6
+indicator("KAFX Pola N Baku - Blueprint Engine [v6.2 Live Cockpit]", shorttitle="KAFX Pola N Live", overlay=true, max_boxes_count=500, max_lines_count=500, max_labels_count=500)
+
+// ==============================================================================
+// 1. INPUT PARAMETER & AUTO-CALIBRATION ENGINE
+// ==============================================================================
+grp_auto      = "=== 1. Auto-Detection Blueprint (Anti-Ribet) ==="
+auto_detect   = input.bool(true, "Aktifkan Auto-Detect Pair & Timeframe", tooltip="Otomatis menyesuaikan Span Kotak, Buffer, dan Lookback fraktal sesuai tabel resmi Blueprint PDF untuk XAUUSD, NAS100, Forex, & Kripto.", group=grp_auto)
+override_k    = input.int(0, "Kecepatan Sinyal / Lookback k (0 = Auto, 1 = Cepat)", minval=0, maxval=5, tooltip="0 = Otomatis Blueprint (M1/M5 k=2, M15/M30 k=3). Isi 1 agar sinyal READY muncul lebih cepat (1 candle konfirmasi). Semakin kecil k, semakin cepat muncul tetapi lebih sensitif noise.", group=grp_auto)
+mode_single   = input.bool(true, "Disiplin Single Trade (1 Posisi Selesai Baru Buka Lagi)", tooltip="True = Disiplin Single Trade (SOP Baku). False = Multi-Trade (Boleh pasang order baru saat tren berjalan).", group=grp_auto)
+use_early_box = input.bool(true, "Tampilkan Calon Kotak Live (Realtime Preview)", tooltip="Menampilkan kotak abu-abu tipis sementara (sebelum fraktal resmi terkunci k candle) agar trader tidak buta menunggu.", group=grp_auto)
+
+grp_core    = "=== 2. Parameter Manual (Jika Auto-Detect Nonaktif) ==="
+m_swing_k   = input.int(3, "Manual Lookback Fraktal (k)", minval=1, maxval=5, group=grp_core)
+target_rr   = input.float(1.5, "Target Risk:Reward (RR)", minval=1.0, step=0.1, tooltip="SOP Baku Blueprint: RR 1:1.50 Asimetris", group=grp_core)
+m_buf_val   = input.float(0.50, "Manual Buffer SL ($ / Poin / Pips)", minval=0.0, step=0.1, group=grp_core)
+m_min_span  = input.float(8.0, "Manual Min Span Kotak", minval=0.0001, group=grp_core)
+m_max_span  = input.float(25.0, "Manual Max Span Kotak", minval=0.0001, group=grp_core)
+max_exp_bar = input.int(15, "Expired Rule: Batas Candle Menunggu", minval=5, maxval=30, tooltip="SOP Blueprint Halaman 3: Order batal jika > 15 candle atau muncul swing baru", group=grp_core)
+
+grp_filter  = "=== 3. Filter Jam Bursa (Golden Hours & Rollover) ==="
+use_session = input.bool(true, "Blokir Jam Rollover Subuh (04:00-06:00 WIB)", group=grp_filter)
+sess_roll   = input.session("0400-0600:23456", "Jam Rollover Blacklist (WIB)", group=grp_filter)
+sess_tz     = input.string("GMT+7", "Zona Waktu", group=grp_filter)
+
+grp_visual         = "=== 4. Tampilan Visual & On-Chart Cockpit ==="
+show_zones         = input.bool(true, "Tampilkan Garis Zona 35% / 65% (Routing)", group=grp_visual)
+show_box           = input.bool(true, "Tampilkan Kotak Konsolidasi Pola N", group=grp_visual)
+show_pending_lines = input.bool(true, "Tampilkan Garis Horizontal Entry / SL / TP (Saat READY)", group=grp_visual)
+show_proj          = input.bool(true, "Tampilkan Proyeksi Target R:R (TP/SL Box)", group=grp_visual)
+show_hud           = input.bool(true, "Tampilkan Live HUD Dashboard", group=grp_visual)
+
+// ==============================================================================
+// 2. DETEKSI OTOMATIS ASET & TIMEFRAME (BLUEPRINT MATRIX)
+// ==============================================================================
+sym_u     = str.upper(syminfo.ticker)
+is_gold   = str.contains(sym_u, "XAU") or str.contains(sym_u, "GOLD")
+is_nasdaq = str.contains(sym_u, "NAS") or str.contains(sym_u, "US100") or str.contains(sym_u, "NDX") or str.contains(sym_u, "USTEC") or str.contains(sym_u, "QQQ")
+is_eurusd = str.contains(sym_u, "EURUSD")
+is_gbpusd = str.contains(sym_u, "GBPUSD")
+is_gbpjpy = str.contains(sym_u, "GBPJPY")
+is_crypto = syminfo.type == "crypto" or str.contains(sym_u, "BTC") or str.contains(sym_u, "ETH") or str.contains(sym_u, "SOL") or str.contains(sym_u, "DOGE")
+
+// Identifikasi Timeframe
+tf_mins = timeframe.isminutes ? timeframe.multiplier : (timeframe.isdaily ? 1440 : (timeframe.isseconds ? 1 : 60))
+is_m1   = (tf_mins == 1)
+is_m5   = (tf_mins == 5)
+is_m15  = (tf_mins == 15)
+is_m30  = (tf_mins == 30)
+is_h1   = (tf_mins == 60)
+is_h4   = (tf_mins == 240)
+
+// Logika Parameter Blueprint Otomatis
+var float auto_min_span = 8.0
+var float auto_max_span = 25.0
+var float auto_buf      = 0.50
+var int   auto_k        = 3
+var string asset_name   = "Universal Asset"
+var string tf_desc      = "Intraday"
+
+atr14 = ta.atr(14)
+
+if is_gold
+    asset_name := "XAUUSD (Emas)"
+    if is_m1
+        auto_min_span := 0.50
+        auto_max_span := 18.0
+        auto_buf      := 0.20
+        auto_k        := 2
+        tf_desc       := "M1 (Scalp EA)"
+    else if is_m5
+        auto_min_span := 2.0
+        auto_max_span := 25.0
+        auto_buf      := 0.35
+        auto_k        := 2
+        tf_desc       := "M5 (Scalp Moderat)"
+    else if is_m15
+        auto_min_span := 4.0
+        auto_max_span := 32.0
+        auto_buf      := 0.50
+        auto_k        := 3
+        tf_desc       := "M15 (Prop Firm)"
+    else if is_m30
+        auto_min_span := 8.0
+        auto_max_span := 50.0
+        auto_buf      := 0.50
+        auto_k        := 3
+        tf_desc       := "M30 (Sweet Spot)"
+    else if is_h1
+        auto_min_span := 15.0
+        auto_max_span := 80.0
+        auto_buf      := 1.00
+        auto_k        := 3
+        tf_desc       := "H1 (Swing)"
+    else
+        auto_min_span := 25.0
+        auto_max_span := 80.0
+        auto_buf      := 2.00
+        auto_k        := 2
+        tf_desc       := "H4 (Kokoh)"
+
+else if is_nasdaq
+    asset_name := "NAS100 (Nasdaq)"
+    if is_m1
+        auto_min_span := 8.0
+        auto_max_span := 75.0
+        auto_buf      := 1.00
+        auto_k        := 2
+        tf_desc       := "M1 (Scalp EA)"
+    else if is_m5
+        auto_min_span := 15.0
+        auto_max_span := 90.0
+        auto_buf      := 1.50
+        auto_k        := 2
+        tf_desc       := "M5 (Scalp Moderat)"
+    else if is_m15
+        auto_min_span := 25.0
+        auto_max_span := 120.0
+        auto_buf      := 2.00
+        auto_k        := 3
+        tf_desc       := "M15 (Prop Firm)"
+    else if is_m30
+        auto_min_span := 40.0
+        auto_max_span := 180.0
+        auto_buf      := 2.50
+        auto_k        := 3
+        tf_desc       := "M30 (Sweet Spot)"
+    else
+        auto_min_span := 60.0
+        auto_max_span := 350.0
+        auto_buf      := 4.00
+        auto_k        := 3
+        tf_desc       := "H1/H4 (Swing)"
+
+else if is_eurusd
+    asset_name := "EURUSD (Forex)"
+    if is_m1
+        auto_min_span := 0.0003
+        auto_max_span := 0.0015
+        auto_buf      := 0.0001
+        auto_k        := 2
+        tf_desc       := "M1 (Scalp)"
+    else if is_m15
+        auto_min_span := 0.0012
+        auto_max_span := 0.0035
+        auto_buf      := 0.0002
+        auto_k        := 3
+        tf_desc       := "M15 (Intraday)"
+    else if is_m30
+        auto_min_span := 0.0018
+        auto_max_span := 0.0050
+        auto_buf      := 0.00025
+        auto_k        := 3
+        tf_desc       := "M30 (Sweet Spot)"
+    else
+        auto_min_span := 0.0030
+        auto_max_span := 0.0090
+        auto_buf      := 0.0003
+        auto_k        := 3
+        tf_desc       := "H1 (Swing)"
+
+else if is_gbpusd
+    asset_name := "GBPUSD (Cable)"
+    if is_m30
+        auto_min_span := 0.0022
+        auto_max_span := 0.0065
+        auto_buf      := 0.0003
+        auto_k        := 3
+        tf_desc       := "M30 (Sweet Spot)"
+    else if is_m15
+        auto_min_span := 0.0015
+        auto_max_span := 0.0045
+        auto_buf      := 0.0002
+        auto_k        := 3
+        tf_desc       := "M15 (Intraday)"
+    else
+        auto_min_span := 0.0005
+        auto_max_span := 0.0020
+        auto_buf      := 0.0001
+        auto_k        := 2
+        tf_desc       := "M1 (Scalp)"
+
+else if is_gbpjpy
+    asset_name := "GBPJPY (Guppy)"
+    if is_m30
+        auto_min_span := 0.28
+        auto_max_span := 0.90
+        auto_buf      := 0.03
+        auto_k        := 3
+        tf_desc       := "M30 (Sweet Spot)"
+    else
+        auto_min_span := 0.15
+        auto_max_span := 0.50
+        auto_buf      := 0.02
+        auto_k        := 2
+        tf_desc       := "M15/M1 (Intraday)"
+
+else if is_crypto
+    asset_name    := "Kripto (" + syminfo.ticker + ")"
+    auto_min_span := atr14 * 0.8
+    auto_max_span := atr14 * 3.5
+    auto_buf      := atr14 * 0.1
+    auto_k        := 3
+    tf_desc       := "Kripto Auto-ATR"
+
+else
+    asset_name    := syminfo.ticker
+    auto_min_span := atr14 * 0.8
+    auto_max_span := atr14 * 3.5
+    auto_buf      := atr14 * 0.1
+    auto_k        := 3
+    tf_desc       := "Adaptive ATR"
+
+// Tetapkan Parameter Aktif (Auto vs Manual)
+final_min_span = auto_detect ? auto_min_span : m_min_span
+final_max_span = auto_detect ? auto_max_span : m_max_span
+final_buf      = auto_detect ? auto_buf      : m_buf_val
+final_k        = override_k > 0 ? override_k : (auto_detect ? auto_k : m_swing_k)
+
+// ==============================================================================
+// 3. FILTER JAM ROLLOVER BURSA (BLACKLIST)
+// ==============================================================================
+is_rollover = use_session and not na(time(timeframe.period, sess_roll, sess_tz))
+bgcolor(is_rollover ? color.new(#ef4444, 90) : na, title="Highlight Jam Rollover (Spread Melebar)")
+
+// ==============================================================================
+// 4. DETEKSI FRAKTAL ANTI-REPAINT & CALON KOTAK LIVE
+// ==============================================================================
+win_len = final_k * 2 + 1
+hi_cand = ta.highestbars(high, win_len)
+lo_cand = ta.lowestbars(low, win_len)
+
+// Kunci fraktal HANYA saat candle close (barstate.isconfirmed) agar tidak kedip/hilang di tengah bar
+is_sh = barstate.isconfirmed and (hi_cand == -final_k)
+is_sl = barstate.isconfirmed and (lo_cand == -final_k)
+
+var float sh_p = na
+var int   sh_b = na
+var float sl_p = na
+var int   sl_b = na
+
+var bool new_swing_formed = false
+new_swing_formed := false
+
+if is_sh
+    sh_p := high[final_k]
+    sh_b := bar_index - final_k
+    new_swing_formed := true
+
+if is_sl
+    sl_p := low[final_k]
+    sl_b := bar_index - final_k
+    new_swing_formed := true
+
+has_box       = not na(sh_p) and not na(sl_p) and (sh_p > sl_p)
+span          = has_box ? (sh_p - sl_p) : 0.0
+is_valid_span = has_box and (span >= final_min_span and span <= final_max_span)
+
+// Calon Struktur Live (Realtime Developing High/Low sebelum konfirmasi k candle)
+dev_hi      = ta.highest(high, win_len)
+dev_lo      = ta.lowest(low, win_len)
+dev_span    = dev_hi - dev_lo
+dev_valid   = dev_span >= final_min_span and dev_span <= final_max_span
+
+// Posisi Relatif Harga dalam Kotak Resmi (Update REALTIME per tick)
+rel_pos       = has_box and span > 0 ? ((close - sl_p) / span) : 0.5
+is_inside_box = has_box and (close >= sl_p) and (close <= sh_p)
+level_65      = has_box ? (sl_p + span * 0.65) : na
+level_35      = has_box ? (sl_p + span * 0.35) : na
+
+// ==============================================================================
+// 5. KOTAK KONSOLIDASI RESMI & CALON KOTAK LIVE
+// ==============================================================================
+var box  active_channel = na
+var box  dev_channel    = na
+var line line_65        = na
+var line line_35        = na
+
+if barstate.islast and show_box
+    box.delete(active_channel)
+    box.delete(dev_channel)
+    line.delete(line_65)
+    line.delete(line_35)
+
+    // Gambar Calon Kotak Live (abu-abu tipis) jika range live berbeda dengan kotak terkonfirmasi
+    if use_early_box and (not has_box or dev_hi != sh_p or dev_lo != sl_p)
+        dev_clr = dev_valid ? #f59e0b : #64748b
+        dev_channel := box.new(left=math.max(0, bar_index - win_len + 1), top=dev_hi, right=bar_index + 4, bottom=dev_lo, border_color=color.new(dev_clr, 65), border_width=1, border_style=line.style_dotted, bgcolor=color.new(dev_clr, 97))
+
+    // Gambar Kotak Fraktal Resmi
+    if has_box
+        left_anchor = math.min(sh_b, sl_b)
+        box_clr     = is_valid_span ? #3b82f6 : #64748b
+        active_channel := box.new(left=left_anchor, top=sh_p, right=bar_index + 8, bottom=sl_p, border_color=color.new(box_clr, 35), border_width=1, border_style=line.style_dashed, bgcolor=color.new(box_clr, 94))
+        if show_zones and is_valid_span
+            line_65 := line.new(left_anchor, level_65, bar_index + 8, level_65, color=color.new(#10b981, 50), style=line.style_dotted, width=1)
+            line_35 := line.new(left_anchor, level_35, bar_index + 8, level_35, color=color.new(#ef4444, 50), style=line.style_dotted, width=1)
+
+// ==============================================================================
+// 6. BLUEPRINT ENGINE: PENDING ORDER, EXPIRED RULE & SCOREBOARD
+// ==============================================================================
+var bool  p_buy_active  = false
+var float p_buy_trigger = na
+var float p_buy_sl      = na
+var float p_buy_tp      = na
+var int   p_buy_bar     = na
+
+var bool  p_sell_active  = false
+var float p_sell_trigger = na
+var float p_sell_sl      = na
+var float p_sell_tp      = na
+var int   p_sell_bar     = na
+
+var bool  in_trade    = false
+var int   trade_side  = 0 // 1 = BUY, -1 = SELL
+var float trade_entry = na
+var float trade_sl    = na
+var float trade_tp    = na
+var box   live_tp_box = na
+var box   live_sl_box = na
+
+var int win_count  = 0
+var int loss_count = 0
+
+// Track kotak terakhir yang sudah dipasang order agar tidak dobel, tapi langsung siap jika swing baru muncul
+var float last_traded_sh = na
+var float last_traded_sl = na
+
+// A. EVALUASI TRADE AKTIF (REALTIME INTRABAR TP / SL)
+if in_trade
+    if trade_side == 1 // Posisi BUY
+        if low <= trade_sl // Pessimistic stop-first jika 1 candle sentuh keduanya
+            in_trade   := false
+            loss_count += 1
+            if not na(live_sl_box)
+                box.set_right(live_sl_box, bar_index)
+                box.set_bgcolor(live_sl_box, color.new(#ef4444, 65))
+            if not na(live_tp_box)
+                box.set_right(live_tp_box, bar_index)
+            label.new(bar_index, trade_sl, "✕ SL HIT (-1.0R)", color=#ef4444, textcolor=color.white, style=label.style_label_up, size=size.tiny)
+            alert("❌ SL HIT BUY di " + syminfo.ticker + " @" + str.tostring(trade_sl, format.mintick), alert.freq_once_per_bar)
+        else if high >= trade_tp
+            in_trade  := false
+            win_count += 1
+            if not na(live_tp_box)
+                box.set_right(live_tp_box, bar_index)
+                box.set_bgcolor(live_tp_box, color.new(#10b981, 65))
+            if not na(live_sl_box)
+                box.set_right(live_sl_box, bar_index)
+            label.new(bar_index, trade_tp, "✓ TP HIT (+" + str.tostring(target_rr, "#.#") + "R)", color=#10b981, textcolor=color.white, style=label.style_label_down, size=size.tiny)
+            alert("✅ TP HIT BUY di " + syminfo.ticker + " @" + str.tostring(trade_tp, format.mintick), alert.freq_once_per_bar)
+        else
+            if not na(live_tp_box)
+                box.set_right(live_tp_box, bar_index + 2)
+            if not na(live_sl_box)
+                box.set_right(live_sl_box, bar_index + 2)
+
+    else if trade_side == -1 // Posisi SELL
+        if high >= trade_sl // Pessimistic stop-first
+            in_trade   := false
+            loss_count += 1
+            if not na(live_sl_box)
+                box.set_right(live_sl_box, bar_index)
+                box.set_bgcolor(live_sl_box, color.new(#ef4444, 65))
+            if not na(live_tp_box)
+                box.set_right(live_tp_box, bar_index)
+            label.new(bar_index, trade_sl, "✕ SL HIT (-1.0R)", color=#ef4444, textcolor=color.white, style=label.style_label_down, size=size.tiny)
+            alert("❌ SL HIT SELL di " + syminfo.ticker + " @" + str.tostring(trade_sl, format.mintick), alert.freq_once_per_bar)
+        else if low <= trade_tp
+            in_trade  := false
+            win_count += 1
+            if not na(live_tp_box)
+                box.set_right(live_tp_box, bar_index)
+                box.set_bgcolor(live_tp_box, color.new(#10b981, 65))
+            if not na(live_sl_box)
+                box.set_right(live_sl_box, bar_index)
+            label.new(bar_index, trade_tp, "✓ TP HIT (+" + str.tostring(target_rr, "#.#") + "R)", color=#10b981, textcolor=color.white, style=label.style_label_up, size=size.tiny)
+            alert("✅ TP HIT SELL di " + syminfo.ticker + " @" + str.tostring(trade_tp, format.mintick), alert.freq_once_per_bar)
+        else
+            if not na(live_tp_box)
+                box.set_right(live_tp_box, bar_index + 2)
+            if not na(live_sl_box)
+                box.set_right(live_sl_box, bar_index + 2)
+
+// B. CEK EXPIRED RULE PADA PENDING ORDER (HANYA SAAT CANDLE CLOSE)
+if barstate.isconfirmed and (p_buy_active or p_sell_active)
+    cancel_order = new_swing_formed or (p_buy_active and (bar_index - p_buy_bar > max_exp_bar)) or (p_sell_active and (bar_index - p_sell_bar > max_exp_bar))
+    if cancel_order
+        p_buy_active  := false
+        p_sell_active := false
+        label.new(bar_index, high, "🚫 EXPIRED: Order Batal (Ganti Struktur / >" + str.tostring(max_exp_bar) + " Bar)", color=color.gray, textcolor=color.white, style=label.style_label_down, size=size.tiny)
+
+// C. CEK TRIGGER PENDING ORDER (REALTIME INTRABAR BREAKOUT!)
+if (mode_single ? not in_trade : true)
+    if p_buy_active and high >= p_buy_trigger
+        in_trade      := true
+        trade_side    := 1
+        trade_entry   := p_buy_trigger
+        trade_sl      := p_buy_sl
+        trade_tp      := p_buy_tp
+        p_buy_active  := false
+        p_sell_active := false
+
+        atr_off = ta.tr * 0.4
+        label.new(bar_index, low - atr_off, "▲ BUY FILLED @" + str.tostring(trade_entry, format.mintick), color=#10b981, textcolor=color.white, style=label.style_label_up, size=size.small)
+
+        if show_proj
+            live_tp_box := box.new(left=bar_index, top=trade_tp, right=bar_index + 4, bottom=trade_entry, border_color=#10b981, border_width=1, bgcolor=color.new(#10b981, 85))
+            live_sl_box := box.new(left=bar_index, top=trade_entry, right=bar_index + 4, bottom=trade_sl, border_color=#ef4444, border_width=1, bgcolor=color.new(#ef4444, 85))
+            label.new(bar_index, trade_tp, "TP: " + str.tostring(trade_tp, format.mintick), color=#10b981, textcolor=color.white, style=label.style_label_lower_left, size=size.tiny)
+            label.new(bar_index, trade_sl, "SL: " + str.tostring(trade_sl, format.mintick), color=#ef4444, textcolor=color.white, style=label.style_label_upper_left, size=size.tiny)
+
+        // Alert REALTIME detik itu juga saat breakout tersentuh!
+        alert("🚀 BUY STOP EXECUTED di " + syminfo.ticker + "! Entry: " + str.tostring(trade_entry, format.mintick) + " | SL: " + str.tostring(trade_sl, format.mintick) + " | TP: " + str.tostring(trade_tp, format.mintick), alert.freq_once_per_bar)
+
+    else if p_sell_active and low <= p_sell_trigger
+        in_trade      := true
+        trade_side    := -1
+        trade_entry   := p_sell_trigger
+        trade_sl      := p_sell_sl
+        trade_tp      := p_sell_tp
+        p_buy_active  := false
+        p_sell_active := false
+
+        atr_off = ta.tr * 0.4
+        label.new(bar_index, high + atr_off, "▼ SELL FILLED @" + str.tostring(trade_entry, format.mintick), color=#ef4444, textcolor=color.white, style=label.style_label_down, size=size.small)
+
+        if show_proj
+            live_tp_box := box.new(left=bar_index, top=trade_entry, right=bar_index + 4, bottom=trade_tp, border_color=#10b981, border_width=1, bgcolor=color.new(#10b981, 85))
+            live_sl_box := box.new(left=bar_index, top=trade_sl, right=bar_index + 4, bottom=trade_entry, border_color=#ef4444, border_width=1, bgcolor=color.new(#ef4444, 85))
+            label.new(bar_index, trade_tp, "TP: " + str.tostring(trade_tp, format.mintick), color=#10b981, textcolor=color.white, style=label.style_label_upper_left, size=size.tiny)
+            label.new(bar_index, trade_sl, "SL: " + str.tostring(trade_sl, format.mintick), color=#ef4444, textcolor=color.white, style=label.style_label_lower_left, size=size.tiny)
+
+        alert("🔻 SELL STOP EXECUTED di " + syminfo.ticker + "! Entry: " + str.tostring(trade_entry, format.mintick) + " | SL: " + str.tostring(trade_sl, format.mintick) + " | TP: " + str.tostring(trade_tp, format.mintick), alert.freq_once_per_bar)
+
+// D. PASANG PENDING ORDER BARU (HANYA SAAT CANDLE CLOSE + HARGA MASIH DI DALAM KOTAK!)
+is_fresh_box    = has_box and (na(last_traded_sh) or sh_p != last_traded_sh or sl_p != last_traded_sl)
+can_place_order = barstate.isconfirmed and (mode_single ? not in_trade : true) and not p_buy_active and not p_sell_active and is_valid_span and is_inside_box and is_fresh_box and not is_rollover
+
+if can_place_order
+    last_traded_sh := sh_p
+    last_traded_sl := sl_p
+    risk_buy       = (sh_p - (sl_p - final_buf))
+    risk_sell      = ((sh_p + final_buf) - sl_p)
+
+    // SOP 1: Harga dekat Atap (> 65%) -> Momentum Bullish -> Single Buy Stop
+    if rel_pos > 0.65
+        p_buy_active  := true
+        p_buy_trigger := sh_p
+        p_buy_sl      := sl_p - final_buf
+        p_buy_tp      := sh_p + (risk_buy * target_rr)
+        p_buy_bar     := bar_index
+        label.new(bar_index, sh_p, "⚡ READY BUY @" + str.tostring(p_buy_trigger, format.mintick) + "\nSL: " + str.tostring(p_buy_sl, format.mintick) + " | TP: " + str.tostring(p_buy_tp, format.mintick), color=#10b981, textcolor=color.white, style=label.style_label_down, size=size.tiny)
+        alert("⚡ SIAP BUY STOP di " + syminfo.ticker + " @" + str.tostring(p_buy_trigger, format.mintick) + " | SL: " + str.tostring(p_buy_sl, format.mintick) + " | TP: " + str.tostring(p_buy_tp, format.mintick), alert.freq_once_per_bar_close)
+
+    // SOP 2: Harga dekat Lantai (< 35%) -> Momentum Bearish -> Single Sell Stop
+    else if rel_pos < 0.35
+        p_sell_active  := true
+        p_sell_trigger := sl_p
+        p_sell_sl      := sh_p + final_buf
+        p_sell_tp      := sl_p - (risk_sell * target_rr)
+        p_sell_bar     := bar_index
+        label.new(bar_index, sl_p, "⚡ READY SELL @" + str.tostring(p_sell_trigger, format.mintick) + "\nSL: " + str.tostring(p_sell_sl, format.mintick) + " | TP: " + str.tostring(p_sell_tp, format.mintick), color=#ef4444, textcolor=color.white, style=label.style_label_up, size=size.tiny)
+        alert("⚡ SIAP SELL STOP di " + syminfo.ticker + " @" + str.tostring(p_sell_trigger, format.mintick) + " | SL: " + str.tostring(p_sell_sl, format.mintick) + " | TP: " + str.tostring(p_sell_tp, format.mintick), alert.freq_once_per_bar_close)
+
+    // SOP 3: Harga di Tengah (35% - 65%) -> Konsolidasi Murni -> Straddle OCO
+    else
+        p_buy_active   := true
+        p_buy_trigger  := sh_p
+        p_buy_sl       := sl_p - final_buf
+        p_buy_tp       := sh_p + (risk_buy * target_rr)
+        p_buy_bar      := bar_index
+
+        p_sell_active  := true
+        p_sell_trigger := sl_p
+        p_sell_sl      := sh_p + final_buf
+        p_sell_tp      := sl_p - (risk_sell * target_rr)
+        p_sell_bar     := bar_index
+        label.new(bar_index, (sh_p + sl_p) / 2, "⚡ READY STRADDLE\nBuy @" + str.tostring(p_buy_trigger, format.mintick) + " | Sell @" + str.tostring(p_sell_trigger, format.mintick), color=#3b82f6, textcolor=color.white, style=label.style_label_center, size=size.tiny)
+        alert("⚡ SIAP STRADDLE OCO di " + syminfo.ticker + " | Buy @" + str.tostring(p_buy_trigger, format.mintick) + " | Sell @" + str.tostring(p_sell_trigger, format.mintick), alert.freq_once_per_bar_close)
+
+// ==============================================================================
+// 7. GARIS HORIZONTAL LIVE PENDING ORDER (MEMUDAHKAN ENTRY MANUAL!)
+// ==============================================================================
+var line  ln_p_buy   = na
+var line  ln_p_sell  = na
+var line  ln_p_sl    = na
+var line  ln_p_tp    = na
+var label lb_p_buy   = na
+var label lb_p_sell  = na
+var label lb_p_sl    = na
+var label lb_p_tp    = na
+
+if barstate.islast
+    line.delete(ln_p_buy)
+    line.delete(ln_p_sell)
+    line.delete(ln_p_sl)
+    line.delete(ln_p_tp)
+    label.delete(lb_p_buy)
+    label.delete(lb_p_sell)
+    label.delete(lb_p_sl)
+    label.delete(lb_p_tp)
+
+    if show_pending_lines and (p_buy_active or p_sell_active)
+        x_end = bar_index + 14
+        if p_buy_active
+            ln_p_buy := line.new(p_buy_bar, p_buy_trigger, x_end, p_buy_trigger, color=#10b981, width=2, style=line.style_solid)
+            lb_p_buy := label.new(x_end, p_buy_trigger, "▶ BUY STOP: " + str.tostring(p_buy_trigger, format.mintick), color=#10b981, textcolor=color.white, style=label.style_label_left, size=size.tiny)
+            if not p_sell_active
+                ln_p_sl := line.new(p_buy_bar, p_buy_sl, x_end, p_buy_sl, color=color.new(#ef4444, 30), width=1, style=line.style_dashed)
+                ln_p_tp := line.new(p_buy_bar, p_buy_tp, x_end, p_buy_tp, color=color.new(#10b981, 30), width=1, style=line.style_dashed)
+                lb_p_sl := label.new(x_end, p_buy_sl, "SL: " + str.tostring(p_buy_sl, format.mintick), color=color.new(#ef4444, 20), textcolor=color.white, style=label.style_label_left, size=size.tiny)
+                lb_p_tp := label.new(x_end, p_buy_tp, "TP: " + str.tostring(p_buy_tp, format.mintick), color=color.new(#10b981, 20), textcolor=color.white, style=label.style_label_left, size=size.tiny)
+        if p_sell_active
+            ln_p_sell := line.new(p_sell_bar, p_sell_trigger, x_end, p_sell_trigger, color=#ef4444, width=2, style=line.style_solid)
+            lb_p_sell := label.new(x_end, p_sell_trigger, "▶ SELL STOP: " + str.tostring(p_sell_trigger, format.mintick), color=#ef4444, textcolor=color.white, style=label.style_label_left, size=size.tiny)
+            if not p_buy_active
+                ln_p_sl := line.new(p_sell_bar, p_sell_sl, x_end, p_sell_sl, color=color.new(#ef4444, 30), width=1, style=line.style_dashed)
+                ln_p_tp := line.new(p_sell_bar, p_sell_tp, x_end, p_sell_tp, color=color.new(#10b981, 30), width=1, style=line.style_dashed)
+                lb_p_sl := label.new(x_end, p_sell_sl, "SL: " + str.tostring(p_sell_sl, format.mintick), color=color.new(#ef4444, 20), textcolor=color.white, style=label.style_label_left, size=size.tiny)
+                lb_p_tp := label.new(x_end, p_sell_tp, "TP: " + str.tostring(p_sell_tp, format.mintick), color=color.new(#10b981, 20), textcolor=color.white, style=label.style_label_left, size=size.tiny)
+
+// ==============================================================================
+// 8. ON-CHART HUD DASHBOARD (LIVE REALTIME ENTRY COCKPIT)
+// ==============================================================================
+var table dash = table.new(position.top_right, 2, 9, bgcolor=color.new(#0f172a, 15), border_color=color.new(#3b82f6, 50), border_width=1)
+
+if barstate.islast and show_hud
+    tot_eval = win_count + loss_count
+    wr_pct   = tot_eval > 0 ? (win_count / tot_eval * 100.0) : 0.0
+    net_r    = (win_count * target_rr) - (loss_count * 1.0)
+
+    // Header
+    table.cell(dash, 0, 0, "KAFX BLUEPRINT", bgcolor=#1e40af, text_color=color.white, text_size=size.small)
+    table.cell(dash, 1, 0, "LIVE COCKPIT [v6.2]", bgcolor=#1e40af, text_color=color.white, text_size=size.small)
+
+    // Baris 1: Aset & Harga Live (Realtime Ticker!)
+    table.cell(dash, 0, 1, "Aset & Harga Live", text_color=#94a3b8, text_size=size.small)
+    table.cell(dash, 1, 1, asset_name + " | " + tf_desc + " • " + str.tostring(close, format.mintick), text_color=#38bdf8, text_size=size.small)
+
+    // Baris 2: SOP Batas Span
+    table.cell(dash, 0, 2, "Aturan Span SOP", text_color=#94a3b8, text_size=size.small)
+    table.cell(dash, 1, 2, str.tostring(final_min_span, "#.####") + " - " + str.tostring(final_max_span, "#.####") + " (k=" + str.tostring(final_k) + ")", text_color=color.white, text_size=size.small)
+
+    // Baris 3: Span Kotak Resmi vs Live Developing Span
+    table.cell(dash, 0, 3, "Span Kotak / Live", text_color=#94a3b8, text_size=size.small)
+    span_valid_str = is_valid_span ? "🟢 VALID" : "🔴 NOISE"
+    table.cell(dash, 1, 3, str.tostring(span, format.mintick) + " (" + span_valid_str + ") | Live: " + str.tostring(dev_span, format.mintick), text_color=is_valid_span ? #10b981 : #f59e0b, text_size=size.small)
+
+    // Baris 4: Posisi Dalam Kotak (Persentase Live)
+    table.cell(dash, 0, 4, "Zona Routing Live", text_color=#94a3b8, text_size=size.small)
+    pct_pos  = rel_pos * 100.0
+    zone_str = not is_inside_box ? "⚪ DI LUAR KOTAK (" + str.tostring(pct_pos, "#") + "%)" : (rel_pos > 0.65 ? "🟢 ATAP " + str.tostring(pct_pos, "#.#") + "% (BUY)" : (rel_pos < 0.35 ? "🔴 LANTAI " + str.tostring(pct_pos, "#.#") + "% (SELL)" : "🔵 TENGAH " + str.tostring(pct_pos, "#.#") + "% (STRADDLE)"))
+    zone_clr = not is_inside_box ? #94a3b8 : (rel_pos > 0.65 ? #10b981 : (rel_pos < 0.35 ? #ef4444 : #38bdf8))
+    table.cell(dash, 1, 4, zone_str, text_color=zone_clr, text_size=size.small)
+
+    // Baris 5: Status Order & Jarak Poin ke Entry (Realtime!)
+    table.cell(dash, 0, 5, "Aksi / Sinyal Live", text_color=#94a3b8, text_size=size.small)
+    float cur_risk = in_trade ? math.abs(trade_entry - trade_sl) : 0.0
+    float live_r   = in_trade and cur_risk > 0 ? (trade_side == 1 ? (close - trade_entry) / cur_risk : (trade_entry - close) / cur_risk) : 0.0
+    string status_str = ""
+    color  status_clr = #94a3b8
+    if in_trade
+        status_str := (trade_side == 1 ? "🟡 RUNNING BUY @" : "🔴 RUNNING SELL @") + str.tostring(trade_entry, format.mintick) + " (" + (live_r >= 0 ? "+" : "") + str.tostring(live_r, "#.##") + "R)"
+        status_clr := live_r >= 0 ? #10b981 : #f59e0b
+    else if p_buy_active and p_sell_active
+        dist_b = math.max(0.0, p_buy_trigger - close)
+        dist_s = math.max(0.0, close - p_sell_trigger)
+        status_str := "🔵 STRADDLE (↑" + str.tostring(dist_b, format.mintick) + " | ↓" + str.tostring(dist_s, format.mintick) + ")"
+        status_clr := #38bdf8
+    else if p_buy_active
+        dist_b = p_buy_trigger - close
+        status_str := "🟢 BUY STOP @" + str.tostring(p_buy_trigger, format.mintick) + " (Jarak: " + str.tostring(dist_b, format.mintick) + ")"
+        status_clr := #10b981
+    else if p_sell_active
+        dist_s = close - p_sell_trigger
+        status_str := "🔴 SELL STOP @" + str.tostring(p_sell_trigger, format.mintick) + " (Jarak: " + str.tostring(dist_s, format.mintick) + ")"
+        status_clr := #ef4444
+    else
+        status_str := "⚪ STANDBY (Tunggu Kotak Valid)"
+        status_clr := #94a3b8
+    table.cell(dash, 1, 5, status_str, text_color=status_clr, text_size=size.small)
+
+    // Baris 6: Level SL & TP Siap Salin!
+    table.cell(dash, 0, 6, "Rencana SL / TP", text_color=#94a3b8, text_size=size.small)
+    string sltp_str = "-"
+    if in_trade
+        sltp_str := "SL: " + str.tostring(trade_sl, format.mintick) + " | TP: " + str.tostring(trade_tp, format.mintick)
+    else if p_buy_active and not p_sell_active
+        sltp_str := "SL: " + str.tostring(p_buy_sl, format.mintick) + " | TP: " + str.tostring(p_buy_tp, format.mintick)
+    else if p_sell_active and not p_buy_active
+        sltp_str := "SL: " + str.tostring(p_sell_sl, format.mintick) + " | TP: " + str.tostring(p_sell_tp, format.mintick)
+    else if p_buy_active and p_sell_active
+        sltp_str := "Buy @" + str.tostring(p_buy_trigger, format.mintick) + " / Sell @" + str.tostring(p_sell_trigger, format.mintick)
+    table.cell(dash, 1, 6, sltp_str, text_color=color.white, text_size=size.small)
+
+    // Baris 7: Scoreboard
+    table.cell(dash, 0, 7, "Scoreboard", text_color=#94a3b8, text_size=size.small)
+    table.cell(dash, 1, 7, str.tostring(win_count) + " TP / " + str.tostring(loss_count) + " SL", text_color=color.white, text_size=size.small)
+
+    // Baris 8: Win Rate & Net R
+    table.cell(dash, 0, 8, "Win Rate (Net R)", text_color=#94a3b8, text_size=size.small)
+    wr_color = wr_pct >= 40.0 ? #10b981 : #ef4444
+    table.cell(dash, 1, 8, str.tostring(wr_pct, "#.#") + "% (" + (net_r >= 0 ? "+" : "") + str.tostring(net_r, "#.#") + " R)", text_color=wr_color, text_size=size.small)

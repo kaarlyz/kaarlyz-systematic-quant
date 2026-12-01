@@ -1,0 +1,447 @@
+//@version=6
+indicator("KAFX Pola N Pro70 [v7 Clean]", shorttitle="KAFX Pro70", overlay=true, max_boxes_count=50, max_lines_count=50, max_labels_count=50)
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// 🎨 DESIGN: Minimal fintech — no label spam, plotshape markers, compact HUD
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+// ══════════════════════ 1. INPUTS ══════════════════════
+grp1 = "⚙ Sistem"
+auto_detect = input.bool(true, "Auto-Detect Pair & TF", group=grp1)
+override_k  = input.int(0, "Override Lookback k (0=Auto)", minval=0, maxval=5, group=grp1)
+mode_single = input.bool(true, "Single Trade Discipline", group=grp1)
+target_rr   = input.float(1.2, "Risk:Reward Target (1.2 = 1:1.2)", minval=0.5, step=0.1, group=grp1, tooltip="1.2 = RR 1:1.2 (Pro70 default) | 1.5 = RR 1:1.5 (Blueprint Baku)")
+
+grp2 = "📐 Manual (jika Auto OFF)"
+m_swing_k   = input.int(3, "Fraktal Lookback (k)", minval=1, maxval=5, group=grp2)
+m_buf_val   = input.float(0.50, "Buffer SL", minval=0.0, step=0.1, group=grp2)
+m_min_span  = input.float(8.0, "Min Span", minval=0.0001, group=grp2)
+m_max_span  = input.float(25.0, "Max Span", minval=0.0001, group=grp2)
+max_exp_bar = input.int(15, "Expired Bars Limit", minval=5, maxval=30, group=grp2)
+
+grp3 = "🕐 Filter"
+use_session  = input.bool(true, "Block Rollover Hours", group=grp3)
+sess_roll    = input.session("0400-0600:23456", "Rollover Window (WIB)", group=grp3)
+sess_tz      = input.string("GMT+7", "Timezone", group=grp3)
+use_peak     = input.bool(false, "Peak Hours Only (13-20 UTC)", group=grp3, tooltip="Pro70 HF preset: hanya trade 13:00-20:00 UTC")
+use_trend_f  = input.bool(false, "EMA Trend Filter (M15+H1)", group=grp3, tooltip="Pro70 TrendFilter TF4: EMA 20/50 alignment di M15 & H1")
+
+grp4 = "👁 Visual"
+show_box     = input.bool(true, "Tampil Kotak", group=grp4)
+show_lines   = input.bool(true, "Tampil Garis Entry/SL/TP", group=grp4)
+show_hud     = input.bool(true, "Tampil HUD", group=grp4)
+show_history = input.int(80, "History Labels (0=off)", minval=0, maxval=200, group=grp4, tooltip="Jumlah bar terakhir yang menampilkan marker. 0 = sembunyikan semua history.")
+
+// ══════════════════════ 2. AUTO-DETECT ENGINE ══════════════════════
+sym_u     = str.upper(syminfo.ticker)
+is_gold   = str.contains(sym_u, "XAU") or str.contains(sym_u, "GOLD")
+is_nasdaq = str.contains(sym_u, "NAS") or str.contains(sym_u, "US100") or str.contains(sym_u, "NDX") or str.contains(sym_u, "USTEC") or str.contains(sym_u, "QQQ")
+is_eurusd = str.contains(sym_u, "EURUSD")
+is_gbpusd = str.contains(sym_u, "GBPUSD")
+is_gbpjpy = str.contains(sym_u, "GBPJPY")
+is_crypto = syminfo.type == "crypto" or str.contains(sym_u, "BTC") or str.contains(sym_u, "ETH")
+
+tf_mins = timeframe.isminutes ? timeframe.multiplier : (timeframe.isdaily ? 1440 : (timeframe.isseconds ? 1 : 60))
+
+var float auto_min_span = 8.0
+var float auto_max_span = 25.0
+var float auto_buf      = 0.50
+var int   auto_k        = 3
+var string asset_name   = "Asset"
+var string tf_desc      = ""
+
+atr14 = ta.atr(14)
+
+if is_gold
+    asset_name := "XAUUSD"
+    if tf_mins <= 1
+        auto_min_span := 0.50, auto_max_span := 18.0, auto_buf := 0.20, auto_k := 2, tf_desc := "M1"
+    else if tf_mins <= 5
+        auto_min_span := 2.0, auto_max_span := 25.0, auto_buf := 0.35, auto_k := 2, tf_desc := "M5"
+    else if tf_mins <= 15
+        auto_min_span := 4.0, auto_max_span := 32.0, auto_buf := 0.50, auto_k := 3, tf_desc := "M15"
+    else if tf_mins <= 30
+        auto_min_span := 8.0, auto_max_span := 50.0, auto_buf := 0.50, auto_k := 3, tf_desc := "M30"
+    else if tf_mins <= 60
+        auto_min_span := 15.0, auto_max_span := 80.0, auto_buf := 1.00, auto_k := 3, tf_desc := "H1"
+    else
+        auto_min_span := 25.0, auto_max_span := 80.0, auto_buf := 2.00, auto_k := 2, tf_desc := "H4"
+else if is_nasdaq
+    asset_name := "NAS100"
+    if tf_mins <= 1
+        auto_min_span := 8.0, auto_max_span := 75.0, auto_buf := 1.00, auto_k := 2, tf_desc := "M1"
+    else if tf_mins <= 5
+        auto_min_span := 15.0, auto_max_span := 90.0, auto_buf := 1.50, auto_k := 2, tf_desc := "M5"
+    else if tf_mins <= 15
+        auto_min_span := 25.0, auto_max_span := 120.0, auto_buf := 2.00, auto_k := 3, tf_desc := "M15"
+    else if tf_mins <= 30
+        auto_min_span := 40.0, auto_max_span := 180.0, auto_buf := 2.50, auto_k := 3, tf_desc := "M30"
+    else
+        auto_min_span := 60.0, auto_max_span := 350.0, auto_buf := 4.00, auto_k := 3, tf_desc := "H1+"
+else if is_eurusd
+    asset_name := "EURUSD"
+    if tf_mins <= 1
+        auto_min_span := 0.0003, auto_max_span := 0.0015, auto_buf := 0.0001, auto_k := 2, tf_desc := "M1"
+    else if tf_mins <= 15
+        auto_min_span := 0.0012, auto_max_span := 0.0035, auto_buf := 0.0002, auto_k := 3, tf_desc := "M15"
+    else if tf_mins <= 30
+        auto_min_span := 0.0018, auto_max_span := 0.0050, auto_buf := 0.00025, auto_k := 3, tf_desc := "M30"
+    else
+        auto_min_span := 0.0030, auto_max_span := 0.0090, auto_buf := 0.0003, auto_k := 3, tf_desc := "H1+"
+else if is_gbpusd
+    asset_name := "GBPUSD"
+    if tf_mins <= 5
+        auto_min_span := 0.0005, auto_max_span := 0.0020, auto_buf := 0.0001, auto_k := 2, tf_desc := "M1/M5"
+    else if tf_mins <= 15
+        auto_min_span := 0.0015, auto_max_span := 0.0045, auto_buf := 0.0002, auto_k := 3, tf_desc := "M15"
+    else
+        auto_min_span := 0.0022, auto_max_span := 0.0065, auto_buf := 0.0003, auto_k := 3, tf_desc := "M30+"
+else if is_gbpjpy
+    asset_name := "GBPJPY"
+    if tf_mins <= 15
+        auto_min_span := 0.15, auto_max_span := 0.50, auto_buf := 0.02, auto_k := 2, tf_desc := "M1/M15"
+    else
+        auto_min_span := 0.28, auto_max_span := 0.90, auto_buf := 0.03, auto_k := 3, tf_desc := "M30+"
+else if is_crypto
+    asset_name := syminfo.ticker
+    auto_min_span := atr14 * 0.8, auto_max_span := atr14 * 3.5, auto_buf := atr14 * 0.1, auto_k := 3, tf_desc := "Crypto"
+else
+    asset_name := syminfo.ticker
+    auto_min_span := atr14 * 0.8, auto_max_span := atr14 * 3.5, auto_buf := atr14 * 0.1, auto_k := 3, tf_desc := "ATR"
+
+final_min  = auto_detect ? auto_min_span : m_min_span
+final_max  = auto_detect ? auto_max_span : m_max_span
+final_buf  = auto_detect ? auto_buf      : m_buf_val
+final_k    = override_k > 0 ? override_k : (auto_detect ? auto_k : m_swing_k)
+
+// ══════════════════════ 3. FILTERS ══════════════════════
+is_rollover = use_session and not na(time(timeframe.period, sess_roll, sess_tz))
+bgcolor(is_rollover ? color.new(#ef4444, 94) : na, title="Rollover Zone")
+
+// Peak hours filter (13:00-20:00 UTC = 20:00-03:00 WIB)
+peak_ok = not use_peak or (hour(time, "UTC") >= 13 and hour(time, "UTC") < 20)
+
+// Trend filter: EMA 20/50 alignment on M15 + H1
+ema_m15_f = request.security(syminfo.tickerid, "15", ta.ema(close, 20))
+ema_m15_s = request.security(syminfo.tickerid, "15", ta.ema(close, 50))
+ema_h1_f  = request.security(syminfo.tickerid, "60", ta.ema(close, 20))
+ema_h1_s  = request.security(syminfo.tickerid, "60", ta.ema(close, 50))
+
+trend_bull = not use_trend_f or (ema_m15_f > ema_m15_s and ema_h1_f > ema_h1_s)
+trend_bear = not use_trend_f or (ema_m15_f < ema_m15_s and ema_h1_f < ema_h1_s)
+
+// ══════════════════════ 4. FRACTAL DETECTION ══════════════════════
+win_len = final_k * 2 + 1
+hi_cand = ta.highestbars(high, win_len)
+lo_cand = ta.lowestbars(low, win_len)
+
+is_sh = barstate.isconfirmed and (hi_cand == -final_k)
+is_sl = barstate.isconfirmed and (lo_cand == -final_k)
+
+var float sh_p = na
+var int   sh_b = na
+var float sl_p = na
+var int   sl_b = na
+var bool  new_swing = false
+new_swing := false
+
+if is_sh
+    sh_p := high[final_k], sh_b := bar_index - final_k, new_swing := true
+if is_sl
+    sl_p := low[final_k], sl_b := bar_index - final_k, new_swing := true
+
+has_box = not na(sh_p) and not na(sl_p) and (sh_p > sl_p)
+span    = has_box ? (sh_p - sl_p) : 0.0
+valid   = has_box and (span >= final_min and span <= final_max)
+
+rel_pos    = has_box and span > 0 ? ((close - sl_p) / span) : 0.5
+inside_box = has_box and close >= sl_p and close <= sh_p
+
+// ══════════════════════ 5. ON-CHART BOX (Clean) ══════════════════════
+var box  act_box  = na
+var line ln_65    = na
+var line ln_35    = na
+
+if barstate.islast and show_box
+    box.delete(act_box)
+    line.delete(ln_65)
+    line.delete(ln_35)
+    if has_box
+        left_a = math.min(sh_b, sl_b)
+        bx_clr = valid ? #3b82f6 : #475569
+        act_box := box.new(left_a, sh_p, bar_index + 6, sl_p, border_color=color.new(bx_clr, 40), border_width=1, border_style=line.style_dashed, bgcolor=color.new(bx_clr, 95))
+        if valid
+            lv65 = sl_p + span * 0.65
+            lv35 = sl_p + span * 0.35
+            ln_65 := line.new(left_a, lv65, bar_index + 6, lv65, color=color.new(#10b981, 65), style=line.style_dotted, width=1)
+            ln_35 := line.new(left_a, lv35, bar_index + 6, lv35, color=color.new(#ef4444, 65), style=line.style_dotted, width=1)
+
+// ══════════════════════ 6. TRADE ENGINE ══════════════════════
+var bool  p_buy  = false
+var float p_buy_trig = na, var float p_buy_sl = na, var float p_buy_tp = na, var int p_buy_bar = na
+
+var bool  p_sell  = false
+var float p_sell_trig = na, var float p_sell_sl = na, var float p_sell_tp = na, var int p_sell_bar = na
+
+var bool  in_trade   = false
+var int   trade_side = 0
+var float trade_en   = na, var float trade_sl_v = na, var float trade_tp_v = na
+var box   tp_box = na, var box sl_box = na
+
+var int win_c = 0, var int loss_c = 0
+var int last_closed_side = 0
+var float last_sh = na, var float last_sl_v = na
+
+// — Track signals for plotshape (avoid label spam!) —
+var bool sig_buy_fill  = false, var bool sig_sell_fill = false
+var bool sig_tp = false, var bool sig_sl_hit = false
+var bool sig_ready_buy = false, var bool sig_ready_sell = false, var bool sig_straddle = false
+var bool sig_expired = false
+
+sig_buy_fill := false, sig_sell_fill := false
+sig_tp := false, sig_sl_hit := false
+sig_ready_buy := false, sig_ready_sell := false, sig_straddle := false
+sig_expired := false
+
+// A. EVALUATE ACTIVE TRADE
+if in_trade
+    if trade_side == 1
+        if low <= trade_sl_v
+            in_trade := false, loss_c += 1, sig_sl_hit := true, last_closed_side := 1
+            if not na(sl_box)
+                box.set_right(sl_box, bar_index), box.set_bgcolor(sl_box, color.new(#ef4444, 70))
+            if not na(tp_box)
+                box.set_right(tp_box, bar_index)
+            alert("❌ SL HIT BUY " + syminfo.ticker + " @" + str.tostring(trade_sl_v, format.mintick), alert.freq_once_per_bar)
+        else if high >= trade_tp_v
+            in_trade := false, win_c += 1, sig_tp := true, last_closed_side := 1
+            if not na(tp_box)
+                box.set_right(tp_box, bar_index), box.set_bgcolor(tp_box, color.new(#10b981, 70))
+            if not na(sl_box)
+                box.set_right(sl_box, bar_index)
+            alert("✅ TP HIT BUY " + syminfo.ticker + " @" + str.tostring(trade_tp_v, format.mintick), alert.freq_once_per_bar)
+        else
+            if not na(tp_box)
+                box.set_right(tp_box, bar_index + 2)
+            if not na(sl_box)
+                box.set_right(sl_box, bar_index + 2)
+
+    else if trade_side == -1
+        if high >= trade_sl_v
+            in_trade := false, loss_c += 1, sig_sl_hit := true, last_closed_side := -1
+            if not na(sl_box)
+                box.set_right(sl_box, bar_index), box.set_bgcolor(sl_box, color.new(#ef4444, 70))
+            if not na(tp_box)
+                box.set_right(tp_box, bar_index)
+            alert("❌ SL HIT SELL " + syminfo.ticker + " @" + str.tostring(trade_sl_v, format.mintick), alert.freq_once_per_bar)
+        else if low <= trade_tp_v
+            in_trade := false, win_c += 1, sig_tp := true, last_closed_side := -1
+            if not na(tp_box)
+                box.set_right(tp_box, bar_index), box.set_bgcolor(tp_box, color.new(#10b981, 70))
+            if not na(sl_box)
+                box.set_right(sl_box, bar_index)
+            alert("✅ TP HIT SELL " + syminfo.ticker + " @" + str.tostring(trade_tp_v, format.mintick), alert.freq_once_per_bar)
+        else
+            if not na(tp_box)
+                box.set_right(tp_box, bar_index + 2)
+            if not na(sl_box)
+                box.set_right(sl_box, bar_index + 2)
+
+// B. EXPIRED RULE
+if barstate.isconfirmed and (p_buy or p_sell)
+    cancel = new_swing or (p_buy and bar_index - p_buy_bar > max_exp_bar) or (p_sell and bar_index - p_sell_bar > max_exp_bar)
+    if cancel
+        p_buy := false, p_sell := false, sig_expired := true
+
+// C. TRIGGER PENDING
+if (mode_single ? not in_trade : true)
+    if p_buy and high >= p_buy_trig
+        in_trade := true, trade_side := 1
+        trade_en := p_buy_trig, trade_sl_v := p_buy_sl, trade_tp_v := p_buy_tp
+        p_buy := false, p_sell := false, sig_buy_fill := true
+        if show_box
+            tp_box := box.new(bar_index, trade_tp_v, bar_index + 3, trade_en, border_color=color.new(#10b981, 50), border_width=1, bgcolor=color.new(#10b981, 90))
+            sl_box := box.new(bar_index, trade_en, bar_index + 3, trade_sl_v, border_color=color.new(#ef4444, 50), border_width=1, bgcolor=color.new(#ef4444, 90))
+        alert("🚀 BUY " + syminfo.ticker + " @" + str.tostring(trade_en, format.mintick) + " SL:" + str.tostring(trade_sl_v, format.mintick) + " TP:" + str.tostring(trade_tp_v, format.mintick), alert.freq_once_per_bar)
+
+    else if p_sell and low <= p_sell_trig
+        in_trade := true, trade_side := -1
+        trade_en := p_sell_trig, trade_sl_v := p_sell_sl, trade_tp_v := p_sell_tp
+        p_buy := false, p_sell := false, sig_sell_fill := true
+        if show_box
+            tp_box := box.new(bar_index, trade_en, bar_index + 3, trade_tp_v, border_color=color.new(#10b981, 50), border_width=1, bgcolor=color.new(#10b981, 90))
+            sl_box := box.new(bar_index, trade_sl_v, bar_index + 3, trade_en, border_color=color.new(#ef4444, 50), border_width=1, bgcolor=color.new(#ef4444, 90))
+        alert("🔻 SELL " + syminfo.ticker + " @" + str.tostring(trade_en, format.mintick) + " SL:" + str.tostring(trade_sl_v, format.mintick) + " TP:" + str.tostring(trade_tp_v, format.mintick), alert.freq_once_per_bar)
+
+// D. PLACE NEW PENDING ORDER
+is_fresh = has_box and (na(last_sh) or sh_p != last_sh or sl_p != last_sl_v)
+can_place = barstate.isconfirmed and (mode_single ? not in_trade : true) and not p_buy and not p_sell and valid and inside_box and is_fresh and not is_rollover and peak_ok
+
+if can_place
+    last_sh := sh_p, last_sl_v := sl_p
+    r_buy  = sh_p - (sl_p - final_buf)
+    r_sell = (sh_p + final_buf) - sl_p
+
+    if rel_pos > 0.65
+        if trend_bull
+            p_buy := true, p_buy_trig := sh_p, p_buy_sl := sl_p - final_buf
+            p_buy_tp := sh_p + r_buy * target_rr, p_buy_bar := bar_index
+            sig_ready_buy := true
+            alert("⚡ BUY STOP " + syminfo.ticker + " @" + str.tostring(sh_p, format.mintick), alert.freq_once_per_bar_close)
+
+    else if rel_pos < 0.35
+        if trend_bear
+            p_sell := true, p_sell_trig := sl_p, p_sell_sl := sh_p + final_buf
+            p_sell_tp := sl_p - r_sell * target_rr, p_sell_bar := bar_index
+            sig_ready_sell := true
+            alert("⚡ SELL STOP " + syminfo.ticker + " @" + str.tostring(sl_p, format.mintick), alert.freq_once_per_bar_close)
+
+    else
+        // Mid zone (35%-65%): Straddle OCO (2 arah)
+        if trend_bull
+            p_buy := true, p_buy_trig := sh_p, p_buy_sl := sl_p - final_buf
+            p_buy_tp := sh_p + r_buy * target_rr, p_buy_bar := bar_index
+        if trend_bear
+            p_sell := true, p_sell_trig := sl_p, p_sell_sl := sh_p + final_buf
+            p_sell_tp := sl_p - r_sell * target_rr, p_sell_bar := bar_index
+        if p_buy or p_sell
+            sig_straddle := true
+            alert("⚡ STRADDLE " + syminfo.ticker + " Buy@" + str.tostring(sh_p, format.mintick) + " Sell@" + str.tostring(sl_p, format.mintick), alert.freq_once_per_bar_close)
+
+// ══════════════════════ 7. VISUAL: plotshape (CLEAN!) ══════════════════════
+// Only show markers within show_history bars from latest bar
+in_view = show_history == 0 ? false : (bar_index >= (last_bar_index - show_history))
+
+// Entry fills — clean small triangles
+plotshape(sig_buy_fill and in_view ? low : na, "BUY", shape.triangleup, location.belowbar, color=#10b981, size=size.small)
+plotshape(sig_sell_fill and in_view ? high : na, "SELL", shape.triangledown, location.abovebar, color=#ef4444, size=size.small)
+
+// TP / SL hits — tiny symbols (split by side to avoid series location error)
+plotshape(sig_tp and in_view and last_closed_side == 1 ? high : na, "TP ✓ Long", shape.diamond, location.abovebar, color=#10b981, size=size.tiny)
+plotshape(sig_tp and in_view and last_closed_side == -1 ? low : na, "TP ✓ Short", shape.diamond, location.belowbar, color=#10b981, size=size.tiny)
+plotshape(sig_sl_hit and in_view and last_closed_side == 1 ? low : na, "SL ✕ Long", shape.xcross, location.belowbar, color=#ef4444, size=size.tiny)
+plotshape(sig_sl_hit and in_view and last_closed_side == -1 ? high : na, "SL ✕ Short", shape.xcross, location.abovebar, color=#ef4444, size=size.tiny)
+
+// Ready signals — tiny dots (no text labels!)
+plotshape(sig_ready_buy and in_view ? low : na, "Ready▲", shape.circle, location.belowbar, color=#10b981, size=size.tiny)
+plotshape(sig_ready_sell and in_view ? high : na, "Ready▼", shape.circle, location.abovebar, color=#ef4444, size=size.tiny)
+plotshape(sig_straddle and in_view ? close : na, "Straddle", shape.circle, location.absolute, color=#3b82f6, size=size.tiny)
+
+// Expired — subtle gray X
+plotshape(sig_expired and in_view ? close : na, "Expired", shape.xcross, location.abovebar, color=#64748b, size=size.tiny)
+
+// ══════════════════════ 8. PENDING ORDER LINES (Live only) ══════════════════════
+var line  ln_buy  = na, var line  ln_sell  = na
+var line  ln_sl_l = na, var line  ln_tp_l  = na
+var label lb_buy  = na, var label lb_sell  = na
+var label lb_sl_l = na, var label lb_tp_l  = na
+
+if barstate.islast
+    line.delete(ln_buy), line.delete(ln_sell)
+    line.delete(ln_sl_l), line.delete(ln_tp_l)
+    label.delete(lb_buy), label.delete(lb_sell)
+    label.delete(lb_sl_l), label.delete(lb_tp_l)
+
+    if show_lines and (p_buy or p_sell)
+        x_e = bar_index + 10
+        if p_buy
+            ln_buy := line.new(p_buy_bar, p_buy_trig, x_e, p_buy_trig, color=#10b981, width=2, style=line.style_solid)
+            lb_buy := label.new(x_e, p_buy_trig, "BUY ▶ " + str.tostring(p_buy_trig, format.mintick), color=color.new(#10b981, 20), textcolor=color.white, style=label.style_label_left, size=size.tiny)
+            if not p_sell
+                ln_sl_l := line.new(p_buy_bar, p_buy_sl, x_e, p_buy_sl, color=color.new(#ef4444, 40), width=1, style=line.style_dashed)
+                ln_tp_l := line.new(p_buy_bar, p_buy_tp, x_e, p_buy_tp, color=color.new(#10b981, 40), width=1, style=line.style_dashed)
+                lb_sl_l := label.new(x_e, p_buy_sl, "SL " + str.tostring(p_buy_sl, format.mintick), color=color.new(#ef4444, 30), textcolor=color.white, style=label.style_label_left, size=size.tiny)
+                lb_tp_l := label.new(x_e, p_buy_tp, "TP " + str.tostring(p_buy_tp, format.mintick), color=color.new(#10b981, 30), textcolor=color.white, style=label.style_label_left, size=size.tiny)
+        if p_sell
+            ln_sell := line.new(p_sell_bar, p_sell_trig, x_e, p_sell_trig, color=#ef4444, width=2, style=line.style_solid)
+            lb_sell := label.new(x_e, p_sell_trig, "SELL ▶ " + str.tostring(p_sell_trig, format.mintick), color=color.new(#ef4444, 20), textcolor=color.white, style=label.style_label_left, size=size.tiny)
+            if not p_buy
+                ln_sl_l := line.new(p_sell_bar, p_sell_sl, x_e, p_sell_sl, color=color.new(#ef4444, 40), width=1, style=line.style_dashed)
+                ln_tp_l := line.new(p_sell_bar, p_sell_tp, x_e, p_sell_tp, color=color.new(#10b981, 40), width=1, style=line.style_dashed)
+                lb_sl_l := label.new(x_e, p_sell_sl, "SL " + str.tostring(p_sell_sl, format.mintick), color=color.new(#ef4444, 30), textcolor=color.white, style=label.style_label_left, size=size.tiny)
+                lb_tp_l := label.new(x_e, p_sell_tp, "TP " + str.tostring(p_sell_tp, format.mintick), color=color.new(#10b981, 30), textcolor=color.white, style=label.style_label_left, size=size.tiny)
+
+// ══════════════════════ 9. BRUTALIST HUD — CENTER ══════════════════════
+// Brutalism: solid black slab, thick white border, monochrome with accent pops, all-caps
+var table hud = table.new(position.middle_center, 3, 5, bgcolor=#000000, border_color=#ffffff, border_width=2, frame_color=#ffffff, frame_width=3)
+
+if barstate.islast and show_hud
+    tot = win_c + loss_c
+    wr  = tot > 0 ? (win_c / tot * 100.0) : 0.0
+    nr  = (win_c * target_rr) - (loss_c * 1.0)
+
+    // ── Row 0: BRAND HEADER ──
+    table.cell(hud, 0, 0, "█ KAFX", bgcolor=#ffffff, text_color=#000000, text_size=size.normal, text_halign=text.align_left)
+    table.cell(hud, 1, 0, "PRO70", bgcolor=#ffffff, text_color=#000000, text_size=size.normal, text_halign=text.align_center)
+    table.cell(hud, 2, 0, asset_name + " " + tf_desc + " █", bgcolor=#ffffff, text_color=#000000, text_size=size.normal, text_halign=text.align_right)
+
+    // ── Row 1: STATUS (big, bold) ──
+    string st = ""
+    color  sc = #94a3b8
+    float  cur_r = 0.0
+    if in_trade
+        float risk_v = math.abs(trade_en - trade_sl_v)
+        cur_r := risk_v > 0 ? (trade_side == 1 ? (close - trade_en) / risk_v : (trade_en - close) / risk_v) : 0.0
+        st := (trade_side == 1 ? "▲ LONG" : "▼ SHORT")
+        sc := cur_r >= 0 ? #00ff88 : #ff3333
+    else if p_buy and p_sell
+        st := "◆ STRADDLE"
+        sc := #00ccff
+    else if p_buy
+        st := "▲ BUY STOP"
+        sc := #00ff88
+    else if p_sell
+        st := "▼ SELL STOP"
+        sc := #ff3333
+    else
+        st := "— STANDBY"
+        sc := #555555
+
+    string r_str = in_trade ? ("  " + (cur_r >= 0 ? "+" : "") + str.tostring(cur_r, "#.##") + "R") : ""
+    table.cell(hud, 0, 1, st, bgcolor=#000000, text_color=sc, text_size=size.large, text_halign=text.align_left)
+    table.cell(hud, 1, 1, r_str, bgcolor=#000000, text_color=sc, text_size=size.large, text_halign=text.align_center)
+    // Live price
+    table.cell(hud, 2, 1, str.tostring(close, format.mintick), bgcolor=#000000, text_color=#ffffff, text_size=size.large, text_halign=text.align_right)
+
+    // ── Row 2: ENTRY → TP ──
+    string e_str = "—"
+    string t_str = ""
+    string s_str = ""
+    if in_trade
+        e_str := str.tostring(trade_en, format.mintick)
+        t_str := "→ " + str.tostring(trade_tp_v, format.mintick)
+        s_str := "SL " + str.tostring(trade_sl_v, format.mintick)
+    else if p_buy and not p_sell
+        e_str := str.tostring(p_buy_trig, format.mintick)
+        t_str := "→ " + str.tostring(p_buy_tp, format.mintick)
+        s_str := "SL " + str.tostring(p_buy_sl, format.mintick)
+    else if p_sell and not p_buy
+        e_str := str.tostring(p_sell_trig, format.mintick)
+        t_str := "→ " + str.tostring(p_sell_tp, format.mintick)
+        s_str := "SL " + str.tostring(p_sell_sl, format.mintick)
+    else if p_buy and p_sell
+        e_str := "↑" + str.tostring(p_buy_trig, format.mintick)
+        t_str := "↓" + str.tostring(p_sell_trig, format.mintick)
+        s_str := "OCO"
+    table.cell(hud, 0, 2, e_str, bgcolor=#111111, text_color=#cccccc, text_size=size.normal, text_halign=text.align_left)
+    table.cell(hud, 1, 2, t_str, bgcolor=#111111, text_color=#00ff88, text_size=size.normal, text_halign=text.align_center)
+    table.cell(hud, 2, 2, s_str, bgcolor=#111111, text_color=#ff3333, text_size=size.normal, text_halign=text.align_right)
+
+    // ── Row 3: BOX SPAN + ZONE ──
+    string sp_s = str.tostring(span, format.mintick)
+    string v_s  = valid ? "VALID" : "NOISE"
+    color  v_c  = valid ? #00ff88 : #555555
+    string zone = rel_pos > 0.65 ? "ATAP " + str.tostring(rel_pos*100, "#") + "%" : (rel_pos < 0.35 ? "LANTAI " + str.tostring(rel_pos*100, "#") + "%" : "TENGAH " + str.tostring(rel_pos*100, "#") + "%")
+    color  zc   = rel_pos > 0.65 ? #00ff88 : (rel_pos < 0.35 ? #ff3333 : #00ccff)
+    table.cell(hud, 0, 3, "SPAN " + sp_s, bgcolor=#000000, text_color=#777777, text_size=size.small, text_halign=text.align_left)
+    table.cell(hud, 1, 3, v_s, bgcolor=#000000, text_color=v_c, text_size=size.small, text_halign=text.align_center)
+    table.cell(hud, 2, 3, zone, bgcolor=#000000, text_color=zc, text_size=size.small, text_halign=text.align_right)
+
+    // ── Row 4: SCOREBOARD ──
+    wr_c = wr >= 50.0 ? #00ff88 : (wr >= 40.0 ? #ffaa00 : #ff3333)
+    string w_str = str.tostring(win_c) + "W"
+    string l_str = str.tostring(loss_c) + "L"
+    string wr_s  = str.tostring(wr, "#.#") + "%  " + (nr >= 0 ? "+" : "") + str.tostring(nr, "#.#") + "R"
+    table.cell(hud, 0, 4, w_str, bgcolor=#111111, text_color=#00ff88, text_size=size.small, text_halign=text.align_left)
+    table.cell(hud, 1, 4, wr_s, bgcolor=#111111, text_color=wr_c, text_size=size.small, text_halign=text.align_center)
+    table.cell(hud, 2, 4, l_str, bgcolor=#111111, text_color=#ff3333, text_size=size.small, text_halign=text.align_right)

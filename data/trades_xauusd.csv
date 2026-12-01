@@ -1,0 +1,1 @@
+trade_id,open_time,close_time,symbol,side,lot,entry_p,exit_p,sl,tp,slippage,spread_pts,commission,pnl,r_mult,exit_reason,balance

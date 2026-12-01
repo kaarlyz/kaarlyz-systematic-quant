@@ -1,0 +1,18 @@
+export const THEME = {
+  bg: "#070B14",
+  bgElevated: "#0D1526",
+  bgCard: "rgba(15, 23, 42, 0.82)",
+  border: "rgba(148, 163, 184, 0.16)",
+  borderBright: "rgba(56, 189, 248, 0.35)",
+  emerald: "#00F5A8",
+  emeraldDim: "rgba(0, 245, 168, 0.14)",
+  cyan: "#38BDF8",
+  cyanDim: "rgba(56, 189, 248, 0.14)",
+  gold: "#F59E0B",
+  goldDim: "rgba(245, 158, 11, 0.15)",
+  coral: "#FB7185",
+  coralDim: "rgba(251, 113, 133, 0.14)",
+  text: "#F8FAFC",
+  textSecondary: "#94A3B8",
+  textMuted: "#64748B",
+} as const;

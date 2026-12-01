@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+.pytest_cache/
+
+# Secrets & local runtime config
+.env
+.env.*
+!.env.example
+*.ini
+
+# Large historical datasets (>50-180 MB) — back up separately offline
+data/*.jsonl
+data/*.parquet
+data/*.csv
+!data/trades_xauusd.csv
+
+# Large MT5 Tester HTML reports & compiled EA binaries (PNG equity charts remain tracked)
+reports/*.htm
+reports/**/*.htm
+experts/*.ex5
+mt5_port/
+
+# Remotion video dependencies & rendered MP4 output
+video/node_modules/
+video/out/
+*.mp4
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
